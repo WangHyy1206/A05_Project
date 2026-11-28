@@ -1,11 +1,11 @@
 package kvdb.oracle;
 
-import kvdb.core.LogStore.KeyValue;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+
+import kvdb.core.LogStore.KeyValue;
 
 /**
  * Oracle tham chiếu hoàn toàn trong RAM dùng {@link TreeMap} của JDK.

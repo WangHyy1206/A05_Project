@@ -191,4 +191,55 @@ class LogStoreTest {
             assertFalse(store.get("b").found());
         }
     }
+
+    @Test
+    void compactionPreservesLiveValuesAndRebuildsLog() throws IOException {
+        Path log = tempDir.resolve("compact.log");
+        long sizeBeforeCompaction;
+        try (LogStore store = new LogStore(log, TreeMapIndex::new, LogStore.FsyncMode.EVERY_WRITE, 1)) {
+            store.put("b", "old");
+            store.put("a", "first");
+            store.put("b", "latest");
+            assertTrue(store.delete("a"));
+            store.put("a", "restored");
+            sizeBeforeCompaction = store.fileSizeBytes();
+
+            store.compact();
+
+            assertEquals(2, store.size());
+            assertEquals(2, store.totalLogRecords());
+            assertTrue(store.fileSizeBytes() < sizeBeforeCompaction);
+            assertEquals("restored", store.get("a").value());
+            assertEquals("latest", store.get("b").value());
+            assertEquals(List.of(
+                    new LogStore.KeyValue("a", "restored"),
+                    new LogStore.KeyValue("b", "latest")
+            ), store.range("a", "z").items());
+            assertEquals(0, store.reopen().truncatedBytes());
+            assertEquals("latest", store.get("b").value());
+        }
+        assertFalse(Files.exists(Path.of(log + ".compact")));
+    }
+
+    @Test
+    void openingStoreRemovesStaleCompactionFile() throws IOException {
+        Path log = tempDir.resolve("stale-compact.log");
+        Path staleCompact = Path.of(log + ".compact");
+        Files.writeString(staleCompact, "incomplete compaction");
+
+        try (LogStore ignored = new LogStore(log, TreeMapIndex::new)) {
+            assertFalse(Files.exists(staleCompact));
+        }
+    }
+
+    @Test
+    void compactionOfEmptyStoreKeepsValidHeader() throws IOException {
+        Path log = tempDir.resolve("empty-compact.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.compact();
+            assertEquals(RecordCodec.FILE_HEADER_SIZE, store.fileSizeBytes());
+            assertEquals(0, store.totalLogRecords());
+            assertEquals(0, store.reopen().liveKeys());
+        }
+    }
 }

@@ -303,6 +303,35 @@ public class LogStore implements Closeable {
         return new ReopenResult(totalLogRecords, index.size(), lastTruncatedBytes);
     }
 
+    /**
+     * Rewrites only live records in key order and atomically replaces the log.
+     */
+    public synchronized void compact() throws IOException {
+        ensureOpen();
+
+        List<MapEntry> entries = new ArrayList<>();
+        index.range("", "\uFFFF", (key, entry) -> entries.add(new MapEntry(key, entry)));
+        List<KeyValue> liveEntries = new ArrayList<>(entries.size());
+        for (MapEntry entry : entries) {
+            liveEntries.add(new KeyValue(entry.key(), readValueAt(entry.entry())));
+        }
+
+        try {
+            close();
+            Compactor.compact(logPath, liveEntries);
+            openInternal();
+        } catch (IOException e) {
+            if (raf == null) {
+                try {
+                    openInternal();
+                } catch (IOException reopenFailure) {
+                    e.addSuppressed(reopenFailure);
+                }
+            }
+            throw e;
+        }
+    }
+
     private void maybeFsync() throws IOException {
         if (fsyncMode == FsyncMode.EVERY_WRITE) {
             raf.getChannel().force(true);
