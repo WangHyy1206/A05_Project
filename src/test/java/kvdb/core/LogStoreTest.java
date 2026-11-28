@@ -1,0 +1,194 @@
+package kvdb.core;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Unit test cho LogStore: ca mẫu bắt buộc, kịch bản catalog, stats,
+ * delete không tồn tại, invalid range, và crash recovery (cắt đuôi hỏng).
+ */
+class LogStoreTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void mandatorySampleCase() throws IOException {
+        Path log = tempDir.resolve("sample.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("a", "7");
+            store.put("b", "3");
+            store.put("a", "9");
+            assertTrue(store.delete("b"));
+
+            LogStore.ReopenResult reopen = store.reopen();
+            assertEquals(4, reopen.replayedRecords());
+            assertEquals(1, reopen.liveKeys());
+            assertEquals(0, reopen.truncatedBytes());
+
+            LogStore.RangeResult range = store.range("a", "z");
+            assertFalse(range.invalidRange());
+            assertEquals(List.of(new LogStore.KeyValue("a", "9")), range.items());
+
+            LogStore.GetResult getB = store.get("b");
+            assertFalse(getB.found());
+            assertNull(getB.value());
+        }
+    }
+
+    @Test
+    void catalogDemoScenario() throws IOException {
+        Path log = tempDir.resolve("catalog.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("item:01", "Laptop:10");
+            store.put("item:02", "Mouse:50");
+            store.put("item:10", "Keyboard:20");
+
+            store.put("item:02", "Mouse:45"); // sửa
+            assertTrue(store.delete("item:01")); // xóa
+
+            LogStore.RangeResult before = store.range("item:02", "item:10");
+            assertEquals(List.of(
+                    new LogStore.KeyValue("item:02", "Mouse:45"),
+                    new LogStore.KeyValue("item:10", "Keyboard:20")
+            ), before.items());
+
+            store.reopen();
+
+            LogStore.GetResult g1 = store.get("item:01");
+            assertFalse(g1.found());
+            assertEquals("Mouse:45", store.get("item:02").value());
+            assertEquals(before.items(), store.range("item:02", "item:10").items());
+        }
+    }
+
+    @Test
+    void repeatedUpdateAndDeleteNeverResurrectsOldValue() throws IOException {
+        Path log = tempDir.resolve("resurrect.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("k", "v1");
+            store.put("k", "v2");
+            assertTrue(store.delete("k"));
+            assertFalse(store.delete("k")); // xóa lần 2 không ghi tombstone
+
+            long sizeAfterDelete = store.fileSizeBytes();
+            assertFalse(store.delete("nonexistent"));
+            assertEquals(sizeAfterDelete, store.fileSizeBytes(), "DELETE non-existent must not append");
+
+            store.reopen();
+            assertFalse(store.get("k").found());
+
+            store.put("k", "v3");
+            store.reopen();
+            assertEquals("v3", store.get("k").value());
+        }
+    }
+
+    @Test
+    void invalidRangeAndStatsTracking() throws IOException {
+        Path log = tempDir.resolve("stats.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("k1", "v1");
+            store.put("k1", "v1_updated");
+            store.put("k2", "v2");
+            store.put("k3", "v3");
+
+            // Invalid range: low > high
+            LogStore.RangeResult invalid = store.range("z", "a");
+            assertTrue(invalid.invalidRange());
+            assertTrue(invalid.items().isEmpty());
+
+            // GET chỉ 1 diskRead trong khi totalLogRecords = 4
+            LogStore.GetResult getRes = store.get("k2");
+            assertTrue(getRes.found());
+            assertEquals(1, getRes.stats().diskReads());
+            assertEquals(4, getRes.stats().totalLogRecords());
+
+            // RANGE [k1, k2] chỉ 2 diskReads
+            LogStore.RangeResult rangeRes = store.range("k1", "k2");
+            assertFalse(rangeRes.invalidRange());
+            assertEquals(2, rangeRes.stats().diskReads());
+            assertEquals(4, rangeRes.stats().totalLogRecords());
+        }
+    }
+
+    @Test
+    void crashRecoveryTruncatesPartialRecordAndCorruptedTail() throws IOException {
+        Path log = tempDir.resolve("crash.log");
+        long validSize;
+        try (LogStore store = new LogStore(log, TreeMapIndex::new, LogStore.FsyncMode.EVERY_WRITE, 1)) {
+            store.put("k1", "committed-1");
+            store.put("k2", "committed-2");
+            validSize = store.fileSizeBytes();
+            store.put("k3", "will-be-corrupted");
+        }
+
+        // Case 1: Cắt cụt record cuối (mô phỏng mất điện khi đang ghi dở)
+        long fullSize = Files.size(log);
+        long cutSize = validSize + (fullSize - validSize) / 2;
+        try (RandomAccessFile raf = new RandomAccessFile(log.toFile(), "rw")) {
+            raf.setLength(cutSize);
+        }
+
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            assertEquals(2, store.size());
+            assertEquals(cutSize - validSize, store.lastTruncatedBytes());
+            assertEquals(validSize, store.fileSizeBytes());
+            assertEquals("committed-1", store.get("k1").value());
+            assertEquals("committed-2", store.get("k2").value());
+            assertFalse(store.get("k3").found());
+
+            // Ghi tiếp sau khi cắt đuôi phải hoạt động bình thường
+            store.put("k4", "after-recovery");
+            store.reopen();
+            assertEquals("after-recovery", store.get("k4").value());
+        }
+
+        // Case 2: Ghi rác vào cuối file và lật bit
+        long beforeGarbage = Files.size(log);
+        try (RandomAccessFile raf = new RandomAccessFile(log.toFile(), "rw")) {
+            raf.seek(beforeGarbage);
+            raf.write(new byte[]{0x12, 0x34, 0x56, 0x78, (byte) 0xFF});
+        }
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            assertEquals(5, store.lastTruncatedBytes());
+            assertEquals(beforeGarbage, store.fileSizeBytes());
+            assertEquals("after-recovery", store.get("k4").value());
+        }
+    }
+
+    @Test
+    void crashRecoveryBitFlipInLastRecord() throws IOException {
+        Path log = tempDir.resolve("bitflip.log");
+        long validSize;
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("a", "1");
+            validSize = store.fileSizeBytes();
+            store.put("b", "2");
+        }
+
+        // Lật 1 bit ở byte cuối cùng của record "b"
+        long fileSize = Files.size(log);
+        try (RandomAccessFile raf = new RandomAccessFile(log.toFile(), "rw")) {
+            raf.seek(fileSize - 1);
+            int b = raf.read();
+            raf.seek(fileSize - 1);
+            raf.write(b ^ 0x01);
+        }
+
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            assertEquals(1, store.size());
+            assertEquals(fileSize - validSize, store.lastTruncatedBytes());
+            assertEquals("1", store.get("a").value());
+            assertFalse(store.get("b").found());
+        }
+    }
+}
