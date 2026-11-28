@@ -1,5 +1,6 @@
 package kvdb.oracle;
 
+import kvdb.core.BPlusTreeIndex;
 import kvdb.core.LogStore;
 import kvdb.core.SkipListIndex;
 import kvdb.core.TreeMapIndex;
@@ -35,6 +36,12 @@ class OracleTest {
     void hundredThousandMixedOpsMatchOracle_SkipList() throws IOException {
         runOracleTest("oracle-skiplist.log", () -> new SkipListIndex(new Random(SEED * 37)),
                 "SkipList");
+    }
+
+    @Test
+    void hundredThousandMixedOpsMatchOracle_BPlusTree() throws IOException {
+        runOracleTest("oracle-bptree.log", () -> new BPlusTreeIndex(64),
+                "BPlusTree");
     }
 
     private void runOracleTest(String fileName, Supplier<kvdb.core.Index> indexFactory, String label)
