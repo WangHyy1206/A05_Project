@@ -1,0 +1,20 @@
+# Build output
+target/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+*.class
+
+# Data files (tạo lúc runtime)
+data/*.log
+data/*.compact
+data/*.hint
+
+# OS
+.DS_Store
+Thumbs.db
