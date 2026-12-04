@@ -2,7 +2,6 @@ package kvdb.core;
 
 import java.io.BufferedInputStream;
 import java.io.Closeable;
-import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,7 +19,7 @@ import java.util.function.Supplier;
  *
  * <p>Log trên đĩa là nguồn sự thật (source of truth); index trong RAM là dữ liệu suy ra.
  * Hỗ trợ: PUT (upsert), GET, DELETE (tombstone nếu tồn tại), RANGE (đóng hai đầu [low, high]),
- * và REOPEN (replay log + cắt đuôi hỏng).
+ * REOPEN (replay log + cắt đuôi hỏng), chuyển đổi index runtime, và COMPACT an toàn crash.
  */
 public class LogStore implements Closeable {
 
@@ -32,6 +31,8 @@ public class LogStore implements Closeable {
 
     public record KeyValue(String key, String value) {}
 
+    public record InventoryRow(String key, String value, long offset, int length) {}
+
     public record GetResult(boolean found, String value, Stats stats) {}
 
     public record RangeResult(List<KeyValue> items, boolean invalidRange, Stats stats) {}
@@ -41,7 +42,7 @@ public class LogStore implements Closeable {
     private static final int DEFAULT_BATCH_SIZE = 100;
 
     private final Path logPath;
-    private final Supplier<Index> indexFactory;
+    private Supplier<Index> indexFactory;
     private final FsyncMode fsyncMode;
     private final int batchSize;
 
@@ -51,6 +52,8 @@ public class LogStore implements Closeable {
     private int totalLogRecords;
     private int pendingWrites;
     private long lastTruncatedBytes;
+    private long cumulativeDiskReads;
+    private long cumulativeDiskWrites;
 
     public LogStore(Path logPath, Supplier<Index> indexFactory) throws IOException {
         this(logPath, indexFactory, FsyncMode.BATCH, DEFAULT_BATCH_SIZE);
@@ -69,46 +72,62 @@ public class LogStore implements Closeable {
         if (logPath.getParent() != null) {
             Files.createDirectories(logPath.getParent());
         }
-        // Xóa file .compact thừa nếu crash trước khi atomic rename
-        Path compactPath = Path.of(logPath.toString() + ".compact");
-        Files.deleteIfExists(compactPath);
+        // Phục hồi hoặc dọn file .compact / .compact.ready nếu crash giữa chừng
+        Compactor.recoverPendingCompaction(logPath);
 
-        this.raf = new RandomAccessFile(logPath.toFile(), "rw");
-        this.index = indexFactory.get();
+        RandomAccessFile openedRaf = new RandomAccessFile(logPath.toFile(), "rw");
+        Index newIndex = indexFactory.get();
         this.totalLogRecords = 0;
         this.pendingWrites = 0;
         this.lastTruncatedBytes = 0;
 
-        long fileLen = raf.length();
+        try {
+            this.raf = openedRaf;
+            this.index = newIndex;
+
+        long fileLen = openedRaf.length();
         if (fileLen == 0) {
             byte[] header = RecordCodec.encodeFileHeader();
-            raf.seek(0);
-            raf.write(header);
+            openedRaf.seek(0);
+            openedRaf.write(header);
+            cumulativeDiskWrites++;
             if (fsyncMode != FsyncMode.NONE) {
-                raf.getChannel().force(true);
+                openedRaf.getChannel().force(true);
             }
             this.end = RecordCodec.FILE_HEADER_SIZE;
             return;
         }
 
-        if (fileLen < RecordCodec.FILE_HEADER_SIZE) {
-            throw new IOException("Corrupted log header: file too short (" + fileLen + " bytes)");
-        }
-        byte[] header = new byte[RecordCodec.FILE_HEADER_SIZE];
-        raf.seek(0);
-        raf.readFully(header);
-        if (!RecordCodec.isValidFileHeader(header)) {
-            throw new IOException("Invalid log header magic or version");
-        }
+            if (fileLen < RecordCodec.FILE_HEADER_SIZE) {
+                throw new IOException("Corrupted log header: file too short (" + fileLen + " bytes)");
+            }
+            byte[] header = new byte[RecordCodec.FILE_HEADER_SIZE];
+            openedRaf.seek(0);
+            openedRaf.readFully(header);
+            if (!RecordCodec.isValidFileHeader(header)) {
+                throw new IOException("Invalid log header magic or version");
+            }
 
-        replayFrom(RecordCodec.FILE_HEADER_SIZE, fileLen);
+            replayFrom(RecordCodec.FILE_HEADER_SIZE, fileLen);
+        } catch (IOException | RuntimeException e) {
+            this.raf = null;
+            this.end = 0;
+            this.totalLogRecords = 0;
+            newIndex.clear();
+            try {
+                openedRaf.close();
+            } catch (IOException closeEx) {
+                e.addSuppressed(closeEx);
+            }
+            throw e;
+        }
     }
 
     private void replayFrom(long startPos, long fileLen) throws IOException {
         long pos = startPos;
         byte[] recHeader = new byte[RecordCodec.RECORD_HEADER_SIZE];
 
-        // Dùng BufferedInputStream 64 KB để đọc tuần tự khi replay, giảm hàng triệu syscall so với raf.readFully
+        // Dùng BufferedInputStream 64 KB để đọc tuần tự khi replay, giảm syscall so với raf.readFully
         try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(logPath.toFile()), 64 * 1024)) {
             long skipped = 0;
             while (skipped < startPos) {
@@ -120,7 +139,6 @@ public class LogStore implements Closeable {
             }
 
             while (pos < fileLen) {
-                // 1. Kiểm tra đủ 13 bytes header record chưa
                 if (pos + RecordCodec.RECORD_HEADER_SIZE > fileLen) {
                     truncateTail(pos, fileLen);
                     return;
@@ -131,12 +149,12 @@ public class LogStore implements Closeable {
                 }
 
                 ByteBuffer hbuf = ByteBuffer.wrap(recHeader);
-                hbuf.getInt(); // crc (kiểm tra bên dưới qua RecordCodec.decode)
+                hbuf.getInt(); // crc được kiểm tra qua RecordCodec.decode bên dưới
                 byte type = hbuf.get();
                 int keyLen = hbuf.getInt();
                 int valLen = hbuf.getInt();
 
-                // 2. Kiểm tra kích thước hợp lệ trước khi cấp phát mảng (tránh OOM khi đuôi file hỏng)
+                // Kiểm tra kích thước hợp lệ trước khi cấp phát mảng (tránh OOM khi đuôi file hỏng)
                 if (keyLen <= 0 || keyLen > RecordCodec.MAX_KEY_BYTES
                         || valLen < 0 || valLen > RecordCodec.MAX_VAL_BYTES
                         || (type != RecordCodec.TYPE_PUT && type != RecordCodec.TYPE_DELETE)
@@ -165,7 +183,6 @@ public class LogStore implements Closeable {
                     return;
                 }
 
-                // 3. Replay vào index theo đúng thứ tự
                 if (decoded.type() == RecordCodec.TYPE_PUT) {
                     index.put(decoded.key(), new Entry(pos, totalLen));
                 } else {
@@ -213,6 +230,7 @@ public class LogStore implements Closeable {
         raf.write(raw);
         end += raw.length;
         totalLogRecords++;
+        cumulativeDiskWrites++;
         maybeFsync();
 
         index.put(key, new Entry(offset, raw.length));
@@ -223,9 +241,7 @@ public class LogStore implements Closeable {
      */
     public synchronized boolean delete(String key) throws IOException {
         ensureOpen();
-        if (key == null || key.isEmpty()) {
-            throw new IllegalArgumentException("Key must not be null or empty");
-        }
+        validateKey(key);
         if (index.get(key) == null) {
             return false;
         }
@@ -234,6 +250,7 @@ public class LogStore implements Closeable {
         raf.write(raw);
         end += raw.length;
         totalLogRecords++;
+        cumulativeDiskWrites++;
         maybeFsync();
 
         index.remove(key);
@@ -245,30 +262,47 @@ public class LogStore implements Closeable {
      */
     public synchronized GetResult get(String key) throws IOException {
         ensureOpen();
-        if (key == null || key.isEmpty()) {
-            return new GetResult(false, null, new Stats(0, 0, 0, totalLogRecords));
-        }
-        Entry entry = index.get(key);
+        validateKey(key);
+        int[] visited = {0};
+        Entry entry = index.get(key, visited);
         if (entry == null) {
-            return new GetResult(false, null, new Stats(1, 0, 0, totalLogRecords));
+            return new GetResult(false, null, new Stats(visited[0], 0, 0, totalLogRecords));
         }
         String val = readValueAt(entry);
-        Stats stats = new Stats(1, 1, entry.length(), totalLogRecords);
+        Stats stats = new Stats(visited[0], 1, entry.length(), totalLogRecords);
         return new GetResult(true, val, stats);
     }
 
     /**
      * Truy vấn khoảng đóng hai đầu [low, high], tăng dần theo String.compareTo.
-     * Nếu low > high, trả danh sách rỗng kèm cờ {@code invalidRange = true}.
+     * Nếu low > high hoặc tham số null, trả danh sách rỗng kèm cờ {@code invalidRange = true}.
      */
     public synchronized RangeResult range(String low, String high) throws IOException {
+        return range(low, high, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Truy vấn khoảng đóng hai đầu [low, high] với giới hạn số lượng kết quả tối đa.
+     */
+    public synchronized RangeResult range(String low, String high, int limit) throws IOException {
         ensureOpen();
+        if (limit < 0) {
+            throw new IllegalArgumentException("Range limit must be non-negative: " + limit);
+        }
         if (low == null || high == null || low.compareTo(high) > 0) {
             return new RangeResult(List.of(), true, new Stats(0, 0, 0, totalLogRecords));
         }
+        if (limit == 0) {
+            return new RangeResult(List.of(), false, new Stats(0, 0, 0, totalLogRecords));
+        }
 
         List<MapEntry> entries = new ArrayList<>();
-        index.range(low, high, (k, e) -> entries.add(new MapEntry(k, e)));
+        int[] visited = {0};
+        index.range(low, high, (k, e) -> {
+            if (entries.size() < limit) {
+                entries.add(new MapEntry(k, e));
+            }
+        }, visited);
 
         List<KeyValue> result = new ArrayList<>(entries.size());
         long bytesRead = 0;
@@ -277,7 +311,7 @@ public class LogStore implements Closeable {
             result.add(new KeyValue(me.key(), val));
             bytesRead += me.entry().length();
         }
-        Stats stats = new Stats(entries.size(), entries.size(), bytesRead, totalLogRecords);
+        Stats stats = new Stats(visited[0], entries.size(), bytesRead, totalLogRecords);
         return new RangeResult(result, false, stats);
     }
 
@@ -287,6 +321,7 @@ public class LogStore implements Closeable {
         byte[] buf = new byte[entry.length()];
         raf.seek(entry.offset());
         raf.readFully(buf);
+        cumulativeDiskReads++;
         RecordCodec.DecodedRecord decoded = RecordCodec.decode(buf);
         if (!decoded.crcOk() || decoded.type() != RecordCodec.TYPE_PUT) {
             throw new IOException("Corrupted data record at offset " + entry.offset());
@@ -304,21 +339,35 @@ public class LogStore implements Closeable {
     }
 
     /**
-     * Rewrites only live records in key order and atomically replaces the log.
+     * Chuyển sang loại Index mới và replay lại log trên đĩa mà không sửa dữ liệu bền vững.
+     */
+    public synchronized ReopenResult reopenWithIndex(Supplier<Index> newIndexFactory) throws IOException {
+        this.indexFactory = Objects.requireNonNull(newIndexFactory, "newIndexFactory");
+        return reopen();
+    }
+
+    /**
+     * Nén log: chỉ giữ lại bản ghi mới nhất của mọi key còn sống theo thứ tự tăng dần,
+     * ghi ra tệp tạm rồi thay thế nguyên tử tệp log gốc.
      */
     public synchronized void compact() throws IOException {
+        compact(null);
+    }
+
+    public synchronized void compact(Compactor.StageListener listener) throws IOException {
         ensureOpen();
 
-        List<MapEntry> entries = new ArrayList<>();
-        index.range("", "\uFFFF", (key, entry) -> entries.add(new MapEntry(key, entry)));
-        List<KeyValue> liveEntries = new ArrayList<>(entries.size());
+        List<KeyValue> liveEntries = new ArrayList<>(index.size());
+        List<MapEntry> entries = new ArrayList<>(index.size());
+        index.forEach((key, entry) -> entries.add(new MapEntry(key, entry)));
         for (MapEntry entry : entries) {
             liveEntries.add(new KeyValue(entry.key(), readValueAt(entry.entry())));
         }
 
         try {
             close();
-            Compactor.compact(logPath, liveEntries);
+            Compactor.compact(logPath, liveEntries, listener);
+            cumulativeDiskWrites += Math.max(1, liveEntries.size());
             openInternal();
         } catch (IOException e) {
             if (raf == null) {
@@ -329,6 +378,12 @@ public class LogStore implements Closeable {
                 }
             }
             throw e;
+        }
+    }
+
+    private static void validateKey(String key) {
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException("Key must not be null or empty");
         }
     }
 
@@ -352,7 +407,7 @@ public class LogStore implements Closeable {
     }
 
     public synchronized int size() {
-        return index.size();
+        return index != null ? index.size() : 0;
     }
 
     public synchronized long fileSizeBytes() {
@@ -365,6 +420,44 @@ public class LogStore implements Closeable {
 
     public synchronized long lastTruncatedBytes() {
         return lastTruncatedBytes;
+    }
+
+    public synchronized Entry inspectIndexEntry(String key) {
+        return index != null ? index.get(key) : null;
+    }
+
+    public synchronized long totalDiskReads() {
+        return cumulativeDiskReads;
+    }
+
+    public synchronized long totalDiskWrites() {
+        return cumulativeDiskWrites;
+    }
+
+    public synchronized Path logPath() {
+        return logPath;
+    }
+
+    /**
+     * Lấy ảnh chụp các bản ghi đang sống trong index để hiển thị trên GUI (giới hạn {@code maxRows}).
+     */
+    public synchronized List<InventoryRow> snapshotInventory(int maxRows) throws IOException {
+        ensureOpen();
+        if (maxRows <= 0) {
+            return List.of();
+        }
+        List<MapEntry> entries = new ArrayList<>();
+        index.forEach((key, entry) -> {
+            if (entries.size() < maxRows) {
+                entries.add(new MapEntry(key, entry));
+            }
+        });
+        List<InventoryRow> rows = new ArrayList<>(entries.size());
+        for (MapEntry me : entries) {
+            String value = readValueAt(me.entry());
+            rows.add(new InventoryRow(me.key(), value, me.entry().offset(), me.entry().length()));
+        }
+        return rows;
     }
 
     @Override

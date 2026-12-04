@@ -3,7 +3,6 @@ package kvdb.core;
 import org.junit.jupiter.api.Test;
 
 import java.util.*;
-import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -96,9 +95,34 @@ class SkipListIndexTest {
     }
 
     @Test
+    void forEachClearAndVisitedCountWork() {
+        SkipListIndex idx = new SkipListIndex(new Random(42));
+        int[] visited = {0};
+        assertNull(idx.get("missing", visited));
+        assertEquals(0, visited[0]);
+
+        idx.put("c", new Entry(30, 3));
+        idx.put("a", new Entry(10, 1));
+        idx.put("b", new Entry(20, 2));
+        idx.checkInvariants();
+
+        assertEquals(new Entry(20, 2), idx.get("b", visited));
+        assertTrue(visited[0] >= 1);
+
+        List<String> keys = new ArrayList<>();
+        idx.forEach((k, e) -> keys.add(k));
+        assertEquals(List.of("a", "b", "c"), keys);
+
+        idx.clear();
+        assertEquals(0, idx.size());
+        assertNull(idx.get("a"));
+        idx.checkInvariants();
+    }
+
+    @Test
     void randomOpsMatchTreeMapOracle() {
         Random rnd = new Random(SEED);
-        Index skipList = new SkipListIndex(new Random(SEED + 1));
+        SkipListIndex skipList = new SkipListIndex(new Random(SEED + 1));
         Index oracle = new TreeMapIndex();
 
         int ops = 50_000;
@@ -145,12 +169,14 @@ class SkipListIndexTest {
                         () -> "range vals(" + lo + ", " + hi + ") step=" + s + " seed=" + SEED);
             }
 
-            if (s % 5000 == 0) {
+            if (s % 500 == 0) {
                 assertEquals(oracle.size(), skipList.size(),
                         () -> "size step=" + s + " seed=" + SEED);
+                skipList.checkInvariants();
             }
         }
 
         assertEquals(oracle.size(), skipList.size());
+        skipList.checkInvariants();
     }
 }

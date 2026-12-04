@@ -1,6 +1,9 @@
 package kvdb.core;
 
+import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.BiConsumer;
 
 /**
@@ -110,7 +113,17 @@ public class SkipListIndex implements Index {
 
     @Override
     public Entry get(String key) {
-        Node node = findNode(key);
+        Node node = findNode(key, null);
+        return (node != null) ? node.entry : null;
+    }
+
+    @Override
+    public Entry get(String key, int[] visitedOut) {
+        int[] visited = {0};
+        Node node = findNode(key, visited);
+        if (visitedOut != null && visitedOut.length > 0) {
+            visitedOut[0] = visited[0];
+        }
         return (node != null) ? node.entry : null;
     }
 
@@ -197,21 +210,54 @@ public class SkipListIndex implements Index {
 
     @Override
     public void range(String low, String high, BiConsumer<String, Entry> out) {
+        range(low, high, out, null);
+    }
+
+    @Override
+    public void range(String low, String high, BiConsumer<String, Entry> out, int[] visitedOut) {
+        int visited = 0;
         // Tìm node đầu tiên có key >= low
         Node current = head;
         for (int i = currentLevel; i >= 0; i--) {
-            while (current.forward[i] != null
-                    && current.forward[i].key.compareTo(low) < 0) {
-                current = current.forward[i];
+            while (current.forward[i] != null) {
+                visited++;
+                if (current.forward[i].key.compareTo(low) < 0) {
+                    current = current.forward[i];
+                } else {
+                    break;
+                }
             }
         }
 
         // Duyệt level 0 từ vị trí tìm được đến khi key > high
         current = current.forward[0];
-        while (current != null && current.key.compareTo(high) <= 0) {
+        while (current != null) {
+            visited++;
+            if (current.key.compareTo(high) > 0) {
+                break;
+            }
             out.accept(current.key, current.entry);
             current = current.forward[0];
         }
+        if (visitedOut != null && visitedOut.length > 0) {
+            visitedOut[0] = visited;
+        }
+    }
+
+    @Override
+    public void forEach(BiConsumer<String, Entry> out) {
+        Node current = head.forward[0];
+        while (current != null) {
+            out.accept(current.key, current.entry);
+            current = current.forward[0];
+        }
+    }
+
+    @Override
+    public void clear() {
+        Arrays.fill(head.forward, null);
+        currentLevel = 0;
+        size = 0;
     }
 
     @Override
@@ -222,18 +268,91 @@ public class SkipListIndex implements Index {
     /**
      * Tìm node có key cho trước. Trả null nếu không tồn tại.
      */
-    private Node findNode(String key) {
+    private Node findNode(String key, int[] visitedOut) {
+        int visited = 0;
         Node current = head;
         for (int i = currentLevel; i >= 0; i--) {
-            while (current.forward[i] != null
-                    && current.forward[i].key.compareTo(key) < 0) {
-                current = current.forward[i];
+            while (current.forward[i] != null) {
+                visited++;
+                if (current.forward[i].key.compareTo(key) < 0) {
+                    current = current.forward[i];
+                } else {
+                    break;
+                }
             }
         }
         Node candidate = current.forward[0];
-        if (candidate != null && candidate.key.equals(key)) {
-            return candidate;
+        Node result = null;
+        if (candidate != null) {
+            visited++;
+            if (candidate.key.equals(key)) {
+                result = candidate;
+            }
         }
-        return null;
+        if (visitedOut != null && visitedOut.length > 0) {
+            visitedOut[0] = visited;
+        }
+        return result;
+    }
+
+    /**
+     * Kiểm tra các bất biến cấu trúc của Skip List (dùng cho kiểm thử).
+     */
+    void checkInvariants() {
+        assert size >= 0 : "Negative size: " + size;
+        assert currentLevel >= 0 && currentLevel < MAX_LEVEL :
+                "Invalid currentLevel: " + currentLevel;
+
+        // 1. Kiểm tra level 0 tăng dần nghiêm ngặt và đúng size
+        int count0 = 0;
+        String prevKey = null;
+        Set<Node> level0Nodes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        Node cur = head.forward[0];
+        while (cur != null) {
+            assert cur.key != null : "Null key in SkipList node";
+            assert cur.entry != null : "Null entry for key " + cur.key;
+            if (prevKey != null) {
+                assert prevKey.compareTo(cur.key) < 0 :
+                        "Level 0 order/duplicate violation: " + prevKey + " >= " + cur.key;
+            }
+            level0Nodes.add(cur);
+            prevKey = cur.key;
+            count0++;
+            cur = cur.forward[0];
+        }
+        assert count0 == size : "Level 0 count " + count0 + " != size " + size;
+
+        // 2. Kiểm tra mỗi level cao hơn: tăng dần nghiêm ngặt và là tập con của level thấp hơn
+        Set<Node> prevLevelNodes = level0Nodes;
+        for (int lvl = 1; lvl < MAX_LEVEL; lvl++) {
+            Node n = head.forward[lvl];
+            if (lvl > currentLevel) {
+                assert n == null : "Level " + lvl + " > currentLevel " + currentLevel + " must be empty";
+                continue;
+            }
+            Set<Node> curLevelNodes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            String prevLvlKey = null;
+            while (n != null) {
+                assert n.forward.length > lvl : "Node forward array too short for level " + lvl;
+                assert prevLevelNodes.contains(n) :
+                        "Node at level " + lvl + " (" + n.key + ") missing from level " + (lvl - 1);
+                if (prevLvlKey != null) {
+                    assert prevLvlKey.compareTo(n.key) < 0 :
+                            "Level " + lvl + " order violation: " + prevLvlKey + " >= " + n.key;
+                }
+                curLevelNodes.add(n);
+                prevLvlKey = n.key;
+                n = n.forward[lvl];
+            }
+            prevLevelNodes = curLevelNodes;
+        }
+
+        if (size > 0) {
+            assert head.forward[currentLevel] != null :
+                    "currentLevel " + currentLevel + " is empty despite size=" + size;
+        } else {
+            assert currentLevel == 0 && head.forward[0] == null :
+                    "Empty SkipList must have currentLevel=0";
+        }
     }
 }

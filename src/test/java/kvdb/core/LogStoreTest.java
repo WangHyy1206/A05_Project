@@ -242,4 +242,130 @@ class LogStoreTest {
             assertEquals(0, store.reopen().liveKeys());
         }
     }
+
+    @Test
+    void p0FunctionalScenarioAndOrderedKeys() throws IOException {
+        Path log = tempDir.resolve("p0-functional.log");
+        try (LogStore store = new LogStore(log, BPlusTreeIndex::new)) {
+            store.put("a", "7");
+            store.put("b", "8");
+            assertEquals("7", store.get("a").value());
+            store.put("a", "9");
+            assertEquals("9", store.get("a").value());
+            assertTrue(store.delete("a"));
+            assertFalse(store.get("a").found());
+            assertFalse(store.delete("a"));
+            assertFalse(store.get("nonexistent").found());
+
+            // Range rỗng và range có giới hạn
+            assertTrue(store.range("m", "z").items().isEmpty());
+            assertEquals(List.of(new LogStore.KeyValue("b", "8")), store.range("b", "b").items());
+
+            store.put("item:10", "10");
+            store.put("item:01", "1");
+            store.put("item:02", "2");
+            assertEquals(List.of(
+                    new LogStore.KeyValue("item:01", "1"),
+                    new LogStore.KeyValue("item:02", "2"),
+                    new LogStore.KeyValue("item:10", "10")
+            ), store.range("item:01", "item:99").items());
+
+            assertEquals(2, store.range("item:01", "item:99", 2).items().size());
+            assertTrue(store.range("item:01", "item:99", 0).items().isEmpty());
+            assertThrows(IllegalArgumentException.class, () -> store.range("a", "z", -1));
+
+            store.compact();
+            store.reopen();
+            assertFalse(store.get("a").found());
+            assertEquals("8", store.get("b").value());
+            assertEquals(3, store.range("item:01", "item:99").items().size());
+        }
+    }
+
+    @Test
+    void compactionExampleFromP0Spec() throws IOException {
+        Path log = tempDir.resolve("compact-example.log");
+        try (LogStore store = new LogStore(log, SkipListIndex::new)) {
+            store.put("A", "10");
+            store.put("B", "20");
+            store.put("A", "30");
+            assertTrue(store.delete("B"));
+            store.put("C", "40");
+
+            store.compact();
+            assertEquals(2, store.size());
+            assertEquals(2, store.totalLogRecords());
+            assertEquals("30", store.get("A").value());
+            assertFalse(store.get("B").found());
+            assertEquals("40", store.get("C").value());
+        }
+    }
+
+    @Test
+    void compactionPreservesHighUnicodeKeysRegressionAud01() throws IOException {
+        Path log = tempDir.resolve("unicode-compact.log");
+        try (LogStore store = new LogStore(log, BPlusTreeIndex::new)) {
+            store.put("normal", "v1");
+            store.put("\uFFFFx", "high-bmp-suffix");
+            store.put("\uFFFF\uFFFF", "max-bmp");
+            store.put("\uD83D\uDE00", "emoji-surrogate");
+
+            store.compact();
+            store.reopen();
+
+            assertEquals(4, store.size());
+            assertEquals("v1", store.get("normal").value());
+            assertEquals("high-bmp-suffix", store.get("\uFFFFx").value());
+            assertEquals("max-bmp", store.get("\uFFFF\uFFFF").value());
+            assertEquals("emoji-surrogate", store.get("\uD83D\uDE00").value());
+        }
+    }
+
+    @Test
+    void indexSwitchingAndValidationConsistency() throws IOException {
+        Path log = tempDir.resolve("switch-index.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            assertThrows(IllegalArgumentException.class, () -> store.get(null));
+            assertThrows(IllegalArgumentException.class, () -> store.get(""));
+            assertThrows(IllegalArgumentException.class, () -> store.delete(""));
+
+            store.put("k1", "v1");
+            store.put("k2", "v2");
+            store.put("k3", "v3");
+            long fileSize = store.fileSizeBytes();
+
+            // Chuyển TreeMap -> SkipList -> B+ Tree trên cùng file log
+            store.reopenWithIndex(SkipListIndex::new);
+            assertEquals(fileSize, store.fileSizeBytes());
+            assertEquals("v2", store.get("k2").value());
+            assertTrue(store.get("k2").stats().indexEntriesVisited() >= 1);
+
+            store.reopenWithIndex(BPlusTreeIndex::new);
+            assertEquals(fileSize, store.fileSizeBytes());
+            assertEquals(3, store.size());
+            assertEquals("v3", store.get("k3").value());
+            assertTrue(store.range("k1", "k3").stats().indexEntriesVisited() >= 3);
+        }
+    }
+
+    @Test
+    void corruptHeaderOnReopenClosesCleanlyWithoutHalfOpenState() throws IOException {
+        Path log = tempDir.resolve("bad-header.log");
+        try (LogStore store = new LogStore(log, TreeMapIndex::new)) {
+            store.put("k1", "v1");
+        }
+
+        // Ghi đè header thành magic rác
+        try (RandomAccessFile raf = new RandomAccessFile(log.toFile(), "rw")) {
+            raf.seek(0);
+            raf.write(new byte[]{'B', 'A', 'D', '!'});
+        }
+
+        assertThrows(IOException.class, () -> new LogStore(log, TreeMapIndex::new));
+
+        // Cũng kiểm tra file ngắn < 8 bytes
+        Path shortLog = tempDir.resolve("short-header.log");
+        Files.write(shortLog, new byte[]{'K', 'V', 'D'});
+        assertThrows(IOException.class, () -> new LogStore(shortLog, TreeMapIndex::new));
+    }
 }

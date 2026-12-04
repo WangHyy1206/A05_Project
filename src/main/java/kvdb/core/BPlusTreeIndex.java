@@ -16,29 +16,20 @@ import java.util.function.BiConsumer;
  * <h3>Bất biến (Invariants)</h3>
  * <ol>
  *   <li>Mọi lá đều ở cùng độ sâu (cây cân bằng hoàn toàn).</li>
- *   <li>Khóa trong mỗi node được sắp xếp tăng dần.</li>
+ *   <li>Mỗi node khác gốc có {@code order / 2 <= keyCount <= order}; gốc có {@code 1 <= keyCount <= order}.</li>
+ *   <li>Khóa trong mỗi node được sắp xếp tăng dần nghiêm ngặt.</li>
  *   <li>Lá liên kết theo thứ tự tăng dần qua con trỏ {@code next}.</li>
  *   <li>Nút trong: {@code children[i]} chứa mọi khóa {@code < keys[i]};
  *       {@code children[keyCount]} chứa mọi khóa {@code >= keys[keyCount-1]}.</li>
  * </ol>
  *
- * <h3>Split</h3>
- * Khi nút đầy (keyCount > order) sau khi chèn:
+ * <h3>Split &amp; Delete</h3>
  * <ul>
- *   <li><b>Lá:</b> tách đôi, <em>sao chép</em> khóa đầu tiên của lá phải lên cha.</li>
- *   <li><b>Nút trong:</b> tách đôi, <em>di chuyển</em> khóa giữa lên cha (không giữ bản sao).</li>
- * </ul>
- *
- * <h3>Delete</h3>
- * Lazy: chỉ xóa khóa khỏi lá, <b>không merge hay redistribute</b>.
- * Nút có thể dưới nửa đầy (underfull). Đây là sự đánh đổi hợp lý: cài đặt đơn giản,
- * và compaction sẽ xây lại cây từ đầu nên không tích lũy lá rỗng mãi.
- *
- * <h3>So sánh với Skip List</h3>
- * <ul>
- *   <li>B+ tree: nút gom nhiều khóa liền nhau → cache locality tốt; lá liên kết → range
- *       scan tuần tự gần O(k) truy cập cache thay vì O(k) nhảy con trỏ ngẫu nhiên.</li>
- *   <li>Skip List: cài đặt đơn giản hơn (không cần split), insert nhanh vì chỉ nối con trỏ.</li>
+ *   <li><b>Split lá:</b> tách đôi, <em>sao chép</em> khóa đầu tiên của lá phải lên cha.</li>
+ *   <li><b>Split nút trong:</b> tách đôi, <em>di chuyển</em> khóa giữa lên cha (không giữ bản sao).</li>
+ *   <li><b>Delete:</b> xóa tại lá; nếu dưới ngưỡng {@code minKeys = order / 2}, ưu tiên
+ *       <b>mượn (redistribution)</b> từ sibling trái/phải, nếu không đủ thì <b>gộp (merge)</b>
+ *       và cập nhật separator key ở cha; tự thu gọn chiều cao gốc nếu gốc rỗng.</li>
  * </ul>
  *
  * @see <a href="https://doi.org/10.1145/356770.356776">Comer, 1979 — The Ubiquitous B-Tree</a>
@@ -52,6 +43,7 @@ public class BPlusTreeIndex implements Index {
     static final int DEFAULT_ORDER = 64;
 
     private final int order;
+    private final int minKeys;
     private Node root;
     private int size;
 
@@ -60,13 +52,14 @@ public class BPlusTreeIndex implements Index {
     }
 
     /**
-     * @param order số khóa tối đa trong mỗi node (tối thiểu 3 để split có nghĩa).
+     * @param order số khóa tối đa trong mỗi node (tối thiểu 3 để split/merge hợp lệ).
      */
     public BPlusTreeIndex(int order) {
         if (order < 3) {
             throw new IllegalArgumentException("Order must be >= 3, got " + order);
         }
         this.order = order;
+        this.minKeys = order / 2;
         this.root = null;
         this.size = 0;
     }
@@ -75,9 +68,6 @@ public class BPlusTreeIndex implements Index {
     //         Node types
     // ============================
 
-    /**
-     * Node trừu tượng. Mỗi node chứa một mảng khóa đã sắp xếp.
-     */
     private static abstract class Node {
         String[] keys;
         int keyCount;
@@ -85,16 +75,12 @@ public class BPlusTreeIndex implements Index {
         abstract boolean isLeaf();
     }
 
-    /**
-     * Nút lá: chứa cặp (key, Entry) và con trỏ tới lá kế tiếp.
-     * Mảng được cấp phát {@code order + 1} ô để chứa tạm khi tràn trước khi split.
-     */
     private static final class LeafNode extends Node {
         Entry[] entries;
-        LeafNode next;  // liên kết lá → hỗ trợ range scan tuần tự
+        LeafNode next;
 
         LeafNode(int order) {
-            this.keys = new String[order + 1];       // +1 cho overflow
+            this.keys = new String[order + 1];       // +1 cho overflow trước khi split
             this.entries = new Entry[order + 1];
             this.keyCount = 0;
             this.next = null;
@@ -103,10 +89,6 @@ public class BPlusTreeIndex implements Index {
         @Override
         boolean isLeaf() { return true; }
 
-        /**
-         * Tìm nhị phân key trong lá.
-         * @return chỉ số nếu tìm thấy (≥ 0), hoặc {@code -(insertionPoint + 1)} nếu không.
-         */
         int find(String key) {
             int lo = 0, hi = keyCount - 1;
             while (lo <= hi) {
@@ -119,7 +101,6 @@ public class BPlusTreeIndex implements Index {
             return -(lo + 1);
         }
 
-        /** Chèn key-entry vào vị trí pos, dịch phần tử phía sau sang phải. */
         void insertAt(int pos, String key, Entry entry) {
             System.arraycopy(keys, pos, keys, pos + 1, keyCount - pos);
             System.arraycopy(entries, pos, entries, pos + 1, keyCount - pos);
@@ -128,7 +109,6 @@ public class BPlusTreeIndex implements Index {
             keyCount++;
         }
 
-        /** Xóa phần tử tại pos, dịch phần tử phía sau sang trái. */
         void removeAt(int pos) {
             int moveCount = keyCount - pos - 1;
             if (moveCount > 0) {
@@ -136,16 +116,11 @@ public class BPlusTreeIndex implements Index {
                 System.arraycopy(entries, pos + 1, entries, pos, moveCount);
             }
             keyCount--;
-            keys[keyCount] = null;      // giải phóng tham chiếu
+            keys[keyCount] = null;
             entries[keyCount] = null;
         }
     }
 
-    /**
-     * Nút trong: chứa khóa phân tách và con trỏ tới node con.
-     * Với keyCount khóa, có keyCount + 1 nhánh con.
-     * children[i] chứa mọi khóa < keys[i]; children[keyCount] chứa mọi khóa ≥ keys[keyCount-1].
-     */
     private static final class InternalNode extends Node {
         Node[] children;
 
@@ -158,10 +133,6 @@ public class BPlusTreeIndex implements Index {
         @Override
         boolean isLeaf() { return false; }
 
-        /**
-         * Tìm chỉ số nhánh con phù hợp cho key bằng binary search.
-         * Trả về i sao cho: keys[i-1] ≤ key < keys[i] (nếu tồn tại).
-         */
         int findChildIndex(String key) {
             int lo = 0, hi = keyCount;
             while (lo < hi) {
@@ -175,7 +146,6 @@ public class BPlusTreeIndex implements Index {
             return lo;
         }
 
-        /** Chèn khóa phân tách và nhánh con mới vào vị trí pos. */
         void insertKeyAndChild(int pos, String key, Node child) {
             System.arraycopy(keys, pos, keys, pos + 1, keyCount - pos);
             System.arraycopy(children, pos + 1, children, pos + 2, keyCount - pos);
@@ -183,9 +153,23 @@ public class BPlusTreeIndex implements Index {
             children[pos + 1] = child;
             keyCount++;
         }
+
+        void removeKeyAndChild(int keyPos, int childPos) {
+            int moveKeys = keyCount - keyPos - 1;
+            if (moveKeys > 0) {
+                System.arraycopy(keys, keyPos + 1, keys, keyPos, moveKeys);
+            }
+            keys[keyCount - 1] = null;
+
+            int moveChildren = keyCount - childPos;
+            if (moveChildren > 0) {
+                System.arraycopy(children, childPos + 1, children, childPos, moveChildren);
+            }
+            children[keyCount] = null;
+            keyCount--;
+        }
     }
 
-    /** Kết quả split: khóa được đẩy lên cha và node mới (nửa phải). */
     private record SplitResult(String promotedKey, Node newNode) {}
 
     // ============================
@@ -194,16 +178,30 @@ public class BPlusTreeIndex implements Index {
 
     @Override
     public Entry get(String key) {
-        if (root == null) return null;
-        LeafNode leaf = findLeaf(key);
+        return get(key, null);
+    }
+
+    @Override
+    public Entry get(String key, int[] visitedOut) {
+        if (root == null) {
+            if (visitedOut != null && visitedOut.length > 0) {
+                visitedOut[0] = 0;
+            }
+            return null;
+        }
+        int[] visited = {0};
+        LeafNode leaf = findLeaf(key, visited);
+        visited[0] += Math.max(1, 32 - Integer.numberOfLeadingZeros(Math.max(1, leaf.keyCount)));
         int idx = leaf.find(key);
+        if (visitedOut != null && visitedOut.length > 0) {
+            visitedOut[0] = visited[0];
+        }
         return (idx >= 0) ? leaf.entries[idx] : null;
     }
 
     @Override
     public void put(String key, Entry e) {
         if (root == null) {
-            // Cây rỗng → tạo lá đầu tiên
             LeafNode leaf = new LeafNode(order);
             leaf.keys[0] = key;
             leaf.entries[0] = e;
@@ -214,9 +212,7 @@ public class BPlusTreeIndex implements Index {
         }
 
         SplitResult split = insertRecursive(root, key, e);
-
         if (split != null) {
-            // Gốc bị split → tạo gốc mới (nút trong) cao hơn 1 tầng
             InternalNode newRoot = new InternalNode(order);
             newRoot.keys[0] = split.promotedKey;
             newRoot.children[0] = root;
@@ -228,44 +224,85 @@ public class BPlusTreeIndex implements Index {
 
     @Override
     public boolean remove(String key) {
-        if (root == null) return false;
-
-        LeafNode leaf = findLeaf(key);
-        int idx = leaf.find(key);
-        if (idx < 0) return false;
-
-        leaf.removeAt(idx);
-        size--;
-
-        // Nếu cây rỗng hoàn toàn, reset gốc
-        if (size == 0) {
-            root = null;
+        if (root == null) {
+            return false;
         }
-
+        boolean removed = deleteRecursive(root, key);
+        if (!removed) {
+            return false;
+        }
+        if (root.isLeaf()) {
+            if (root.keyCount == 0) {
+                root = null;
+            }
+        } else {
+            InternalNode internalRoot = (InternalNode) root;
+            if (internalRoot.keyCount == 0) {
+                root = internalRoot.children[0];
+            }
+        }
         return true;
     }
 
     @Override
     public void range(String low, String high, BiConsumer<String, Entry> out) {
-        if (root == null) return;
+        range(low, high, out, null);
+    }
 
-        // Bước 1: Tìm lá chứa (hoặc gần nhất với) low — O(log n)
-        LeafNode leaf = findLeaf(low);
+    @Override
+    public void range(String low, String high, BiConsumer<String, Entry> out, int[] visitedOut) {
+        if (root == null) {
+            if (visitedOut != null && visitedOut.length > 0) {
+                visitedOut[0] = 0;
+            }
+            return;
+        }
 
-        // Bước 2: Tìm vị trí bắt đầu trong lá (khóa đầu tiên ≥ low)
+        int[] visited = {0};
+        LeafNode leaf = findLeaf(low, visited);
         int startIdx = firstGE(leaf, low);
 
-        // Bước 3: Duyệt tuần tự qua lá liên kết cho đến khi key > high — O(k)
         while (leaf != null) {
             for (int i = startIdx; i < leaf.keyCount; i++) {
+                visited[0]++;
                 if (leaf.keys[i].compareTo(high) > 0) {
-                    return; // vượt biên trên
+                    if (visitedOut != null && visitedOut.length > 0) {
+                        visitedOut[0] = visited[0];
+                    }
+                    return;
                 }
                 out.accept(leaf.keys[i], leaf.entries[i]);
             }
             leaf = leaf.next;
             startIdx = 0;
         }
+        if (visitedOut != null && visitedOut.length > 0) {
+            visitedOut[0] = visited[0];
+        }
+    }
+
+    @Override
+    public void forEach(BiConsumer<String, Entry> out) {
+        if (root == null) {
+            return;
+        }
+        Node node = root;
+        while (!node.isLeaf()) {
+            node = ((InternalNode) node).children[0];
+        }
+        LeafNode leaf = (LeafNode) node;
+        while (leaf != null) {
+            for (int i = 0; i < leaf.keyCount; i++) {
+                out.accept(leaf.keys[i], leaf.entries[i]);
+            }
+            leaf = leaf.next;
+        }
+    }
+
+    @Override
+    public void clear() {
+        root = null;
+        size = 0;
     }
 
     @Override
@@ -274,21 +311,25 @@ public class BPlusTreeIndex implements Index {
     }
 
     // ============================
-    //       Private helpers
+    //     Insert / Split helpers
     // ============================
 
-    /** Tìm lá chứa (hoặc sẽ chứa) key bằng cách đi từ gốc xuống. */
-    private LeafNode findLeaf(String key) {
+    private LeafNode findLeaf(String key, int[] visited) {
         Node node = root;
         while (!node.isLeaf()) {
+            if (visited != null) {
+                visited[0]++;
+            }
             InternalNode internal = (InternalNode) node;
             int childIdx = internal.findChildIndex(key);
             node = internal.children[childIdx];
         }
+        if (visited != null) {
+            visited[0]++;
+        }
         return (LeafNode) node;
     }
 
-    /** Tìm chỉ số đầu tiên trong lá có key ≥ target. */
     private static int firstGE(LeafNode leaf, String target) {
         int lo = 0, hi = leaf.keyCount;
         while (lo < hi) {
@@ -302,55 +343,32 @@ public class BPlusTreeIndex implements Index {
         return lo;
     }
 
-    /**
-     * Chèn đệ quy vào cây con có gốc là node.
-     * @return SplitResult nếu node bị tách, null nếu không.
-     */
     private SplitResult insertRecursive(Node node, String key, Entry e) {
         if (node.isLeaf()) {
             return insertIntoLeaf((LeafNode) node, key, e);
-        } else {
-            return insertIntoInternal((InternalNode) node, key, e);
         }
+        return insertIntoInternal((InternalNode) node, key, e);
     }
 
     private SplitResult insertIntoLeaf(LeafNode leaf, String key, Entry e) {
         int idx = leaf.find(key);
         if (idx >= 0) {
-            // Key đã tồn tại → upsert, không tăng size, không split
             leaf.entries[idx] = e;
             return null;
         }
 
-        // Chèn vào vị trí đúng thứ tự
         int insertPos = -(idx + 1);
         leaf.insertAt(insertPos, key, e);
         size++;
 
-        // Kiểm tra overflow
         if (leaf.keyCount <= order) {
             return null;
         }
-
-        // --- Split lá ---
         return splitLeaf(leaf);
     }
 
-    /**
-     * Tách lá thành 2 nửa.
-     * <pre>
-     * Trước: [k0, k1, k2, k3, k4]  (overflow, order=4)
-     * splitAt = 5/2 = 2
-     *
-     * Sau:   [k0, k1]          ← lá cũ (nửa trái)
-     *        [k2, k3, k4]      ← lá mới (nửa phải)
-     *        promotedKey = k2  ← SAO CHÉP lên cha
-     *
-     * Liên kết: cũ.next → mới → (cũ.next cũ)
-     * </pre>
-     */
     private SplitResult splitLeaf(LeafNode leaf) {
-        int total = leaf.keyCount;        // = order + 1
+        int total = leaf.keyCount;
         int splitAt = total / 2;
         int rightCount = total - splitAt;
 
@@ -359,18 +377,15 @@ public class BPlusTreeIndex implements Index {
         System.arraycopy(leaf.entries, splitAt, newLeaf.entries, 0, rightCount);
         newLeaf.keyCount = rightCount;
 
-        // Dọn nửa phải của lá cũ
         for (int i = splitAt; i < total; i++) {
             leaf.keys[i] = null;
             leaf.entries[i] = null;
         }
         leaf.keyCount = splitAt;
 
-        // Nối liên kết lá
         newLeaf.next = leaf.next;
         leaf.next = newLeaf;
 
-        // Sao chép khóa đầu tiên của lá phải lên cha
         return new SplitResult(newLeaf.keys[0], newLeaf);
     }
 
@@ -382,44 +397,24 @@ public class BPlusTreeIndex implements Index {
             return null;
         }
 
-        // Con bị split → chèn khóa phân tách và con mới vào node này
         node.insertKeyAndChild(childIdx, childSplit.promotedKey, childSplit.newNode);
-
         if (node.keyCount <= order) {
             return null;
         }
-
-        // --- Split nút trong ---
         return splitInternal(node);
     }
 
-    /**
-     * Tách nút trong thành 2 nửa.
-     * <pre>
-     * Trước: keys = [k0, k1, k2, k3, k4], children = [c0, c1, c2, c3, c4, c5]
-     * splitAt = 5/2 = 2
-     *
-     * Sau:   keys = [k0, k1],              children = [c0, c1, c2]       ← nửa trái
-     *        promotedKey = k2               ← DI CHUYỂN lên cha (không giữ bản sao)
-     *        newKeys = [k3, k4],            newChildren = [c3, c4, c5]    ← nửa phải
-     * </pre>
-     */
     private SplitResult splitInternal(InternalNode node) {
-        int total = node.keyCount;        // = order + 1
+        int total = node.keyCount;
         int splitAt = total / 2;
-
-        // Khóa tại splitAt được đẩy lên cha
         String promotedKey = node.keys[splitAt];
-
         int rightKeyCount = total - splitAt - 1;
-        InternalNode newNode = new InternalNode(order);
 
-        // Copy nửa phải (sau khóa promotedKey)
+        InternalNode newNode = new InternalNode(order);
         System.arraycopy(node.keys, splitAt + 1, newNode.keys, 0, rightKeyCount);
         System.arraycopy(node.children, splitAt + 1, newNode.children, 0, rightKeyCount + 1);
         newNode.keyCount = rightKeyCount;
 
-        // Dọn nửa phải của node cũ
         for (int i = splitAt; i < total; i++) {
             node.keys[i] = null;
         }
@@ -432,12 +427,148 @@ public class BPlusTreeIndex implements Index {
     }
 
     // ============================
+    //   Delete / Borrow / Merge
+    // ============================
+
+    private boolean deleteRecursive(Node node, String key) {
+        if (node.isLeaf()) {
+            LeafNode leaf = (LeafNode) node;
+            int idx = leaf.find(key);
+            if (idx < 0) {
+                return false;
+            }
+            leaf.removeAt(idx);
+            size--;
+            return true;
+        }
+
+        InternalNode internal = (InternalNode) node;
+        int childIdx = internal.findChildIndex(key);
+        Node child = internal.children[childIdx];
+
+        if (!deleteRecursive(child, key)) {
+            return false;
+        }
+
+        if (child.keyCount < minKeys) {
+            if (child.isLeaf()) {
+                rebalanceLeaf(internal, childIdx);
+            } else {
+                rebalanceInternal(internal, childIdx);
+            }
+        }
+        return true;
+    }
+
+    private void rebalanceLeaf(InternalNode parent, int idx) {
+        LeafNode leaf = (LeafNode) parent.children[idx];
+
+        // 1. Thử mượn từ sibling trái
+        if (idx > 0) {
+            LeafNode left = (LeafNode) parent.children[idx - 1];
+            if (left.keyCount > minKeys) {
+                int last = left.keyCount - 1;
+                leaf.insertAt(0, left.keys[last], left.entries[last]);
+                left.removeAt(last);
+                parent.keys[idx - 1] = leaf.keys[0];
+                return;
+            }
+        }
+
+        // 2. Thử mượn từ sibling phải
+        if (idx < parent.keyCount) {
+            LeafNode right = (LeafNode) parent.children[idx + 1];
+            if (right.keyCount > minKeys) {
+                leaf.insertAt(leaf.keyCount, right.keys[0], right.entries[0]);
+                right.removeAt(0);
+                parent.keys[idx] = right.keys[0];
+                return;
+            }
+        }
+
+        // 3. Không mượn được -> gộp (merge)
+        if (idx > 0) {
+            LeafNode left = (LeafNode) parent.children[idx - 1];
+            mergeLeaves(left, leaf);
+            parent.removeKeyAndChild(idx - 1, idx);
+        } else {
+            LeafNode right = (LeafNode) parent.children[1];
+            mergeLeaves(leaf, right);
+            parent.removeKeyAndChild(0, 1);
+        }
+    }
+
+    private static void mergeLeaves(LeafNode target, LeafNode source) {
+        System.arraycopy(source.keys, 0, target.keys, target.keyCount, source.keyCount);
+        System.arraycopy(source.entries, 0, target.entries, target.keyCount, source.keyCount);
+        target.keyCount += source.keyCount;
+        target.next = source.next;
+    }
+
+    private void rebalanceInternal(InternalNode parent, int idx) {
+        InternalNode node = (InternalNode) parent.children[idx];
+
+        // 1. Thử mượn từ sibling trái
+        if (idx > 0) {
+            InternalNode left = (InternalNode) parent.children[idx - 1];
+            if (left.keyCount > minKeys) {
+                System.arraycopy(node.keys, 0, node.keys, 1, node.keyCount);
+                System.arraycopy(node.children, 0, node.children, 1, node.keyCount + 1);
+                node.keys[0] = parent.keys[idx - 1];
+                node.children[0] = left.children[left.keyCount];
+                node.keyCount++;
+
+                parent.keys[idx - 1] = left.keys[left.keyCount - 1];
+                left.keys[left.keyCount - 1] = null;
+                left.children[left.keyCount] = null;
+                left.keyCount--;
+                return;
+            }
+        }
+
+        // 2. Thử mượn từ sibling phải
+        if (idx < parent.keyCount) {
+            InternalNode right = (InternalNode) parent.children[idx + 1];
+            if (right.keyCount > minKeys) {
+                node.keys[node.keyCount] = parent.keys[idx];
+                node.children[node.keyCount + 1] = right.children[0];
+                node.keyCount++;
+
+                parent.keys[idx] = right.keys[0];
+                System.arraycopy(right.keys, 1, right.keys, 0, right.keyCount - 1);
+                System.arraycopy(right.children, 1, right.children, 0, right.keyCount);
+                right.keys[right.keyCount - 1] = null;
+                right.children[right.keyCount] = null;
+                right.keyCount--;
+                return;
+            }
+        }
+
+        // 3. Không mượn được -> gộp (merge) kèm separator từ cha
+        if (idx > 0) {
+            InternalNode left = (InternalNode) parent.children[idx - 1];
+            mergeInternals(left, parent.keys[idx - 1], node);
+            parent.removeKeyAndChild(idx - 1, idx);
+        } else {
+            InternalNode right = (InternalNode) parent.children[1];
+            mergeInternals(node, parent.keys[0], right);
+            parent.removeKeyAndChild(0, 1);
+        }
+    }
+
+    private static void mergeInternals(InternalNode target, String separator, InternalNode source) {
+        target.keys[target.keyCount] = separator;
+        System.arraycopy(source.keys, 0, target.keys, target.keyCount + 1, source.keyCount);
+        System.arraycopy(source.children, 0, target.children, target.keyCount + 1, source.keyCount + 1);
+        target.keyCount += 1 + source.keyCount;
+    }
+
+    // ============================
     //   Kiểm tra bất biến (test)
     // ============================
 
     /**
-     * Kiểm tra tất cả bất biến cấu trúc B+ tree.
-     * Dùng trong unit test để phát hiện lỗi logic khi split/delete.
+     * Kiểm tra tất cả bất biến cấu trúc B+ tree (bao gồm occupancy tối thiểu sau delete).
      * @throws AssertionError nếu vi phạm bất biến
      */
     void checkInvariants() {
@@ -445,20 +576,42 @@ public class BPlusTreeIndex implements Index {
             assert size == 0 : "Root is null but size = " + size;
             return;
         }
-        // 1. Đếm tổng key ở lá phải = size
+
+        // 1. Occupancy ở gốc và mọi node con
+        checkOccupancy(root, true);
+
+        // 2. Đếm tổng key ở lá phải = size
         int leafKeyCount = countLeafKeys(root);
         assert leafKeyCount == size :
                 "Leaf key count " + leafKeyCount + " != size " + size;
 
-        // 2. Mọi lá cùng độ sâu
+        // 3. Mọi lá cùng độ sâu
         int leafDepth = measureLeafDepth(root, 0);
         checkAllLeavesAtDepth(root, 0, leafDepth);
 
-        // 3. Khóa trong mỗi node sorted và nằm trong biên cha
+        // 4. Khóa trong mỗi node sorted và nằm trong biên cha
         checkOrdering(root, null, null);
 
-        // 4. Lá liên kết đúng thứ tự
+        // 5. Lá liên kết đúng thứ tự
         checkLeafLinks();
+    }
+
+    private void checkOccupancy(Node node, boolean isRoot) {
+        assert node.keyCount <= order :
+                "Node overflow: keyCount=" + node.keyCount + " > order=" + order;
+        if (isRoot) {
+            assert node.keyCount >= 1 : "Root must have >= 1 key when tree non-empty";
+        } else {
+            assert node.keyCount >= minKeys :
+                    "Underfull non-root node: keyCount=" + node.keyCount + " < minKeys=" + minKeys;
+        }
+        if (!node.isLeaf()) {
+            InternalNode in = (InternalNode) node;
+            for (int i = 0; i <= in.keyCount; i++) {
+                assert in.children[i] != null : "Null child at " + i;
+                checkOccupancy(in.children[i], false);
+            }
+        }
     }
 
     private int countLeafKeys(Node node) {
@@ -518,7 +671,6 @@ public class BPlusTreeIndex implements Index {
     }
 
     private void checkLeafLinks() {
-        // Tìm lá trái nhất
         Node node = root;
         while (!node.isLeaf()) {
             node = ((InternalNode) node).children[0];

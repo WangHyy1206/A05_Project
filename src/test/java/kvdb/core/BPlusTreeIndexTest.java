@@ -1,8 +1,6 @@
 package kvdb.core;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.RepeatedTest;
-
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -188,9 +186,63 @@ class BPlusTreeIndexTest {
     }
 
     @Test
+    void deleteBorrowMergeAndRootCollapseOrder3And4() {
+        for (int order : new int[]{3, 4}) {
+            BPlusTreeIndex idx = new BPlusTreeIndex(order);
+            int n = 60;
+            for (int i = 0; i < n; i++) {
+                idx.put(String.format("k:%03d", i), new Entry(i * 10L, i + 1));
+                idx.checkInvariants();
+            }
+            // Xóa hết theo thứ tự tăng dần (ép borrow phải + merge + co gốc)
+            for (int i = 0; i < n; i++) {
+                assertTrue(idx.remove(String.format("k:%03d", i)));
+                idx.checkInvariants();
+            }
+            assertEquals(0, idx.size());
+
+            // Chèn lại và xóa hết theo thứ tự giảm dần (ép borrow trái + merge)
+            for (int i = 0; i < n; i++) {
+                idx.put(String.format("k:%03d", i), new Entry(i * 20L, i + 1));
+            }
+            idx.checkInvariants();
+            for (int i = n - 1; i >= 0; i--) {
+                assertTrue(idx.remove(String.format("k:%03d", i)));
+                idx.checkInvariants();
+            }
+            assertEquals(0, idx.size());
+        }
+    }
+
+    @Test
+    void forEachClearAndVisitedCountWork() {
+        BPlusTreeIndex idx = new BPlusTreeIndex(4);
+        int[] visited = {0};
+        assertNull(idx.get("missing", visited));
+        assertEquals(0, visited[0]);
+
+        for (int i = 0; i < 15; i++) {
+            idx.put(String.format("k:%02d", i), new Entry(i, 1));
+        }
+        assertNotNull(idx.get("k:07", visited));
+        assertTrue(visited[0] >= 2);
+
+        List<String> all = new ArrayList<>();
+        idx.forEach((k, e) -> all.add(k));
+        assertEquals(15, all.size());
+        assertEquals("k:00", all.get(0));
+        assertEquals("k:14", all.get(14));
+
+        idx.clear();
+        assertEquals(0, idx.size());
+        assertNull(idx.get("k:00"));
+        idx.checkInvariants();
+    }
+
+    @Test
     void randomOpsMatchTreeMapOracle() {
         Random rnd = new Random(SEED);
-        BPlusTreeIndex bpt = new BPlusTreeIndex(4); // small order → more splits
+        BPlusTreeIndex bpt = new BPlusTreeIndex(4); // small order → more splits/borrows/merges
         Index oracle = new TreeMapIndex();
 
         int ops = 50_000;
@@ -237,8 +289,8 @@ class BPlusTreeIndexTest {
                         () -> "range vals(" + lo + ", " + hi + ") step=" + s + " seed=" + SEED);
             }
 
-            // Kiểm tra bất biến mỗi 1000 bước
-            if (s % 1000 == 0) {
+            // Kiểm tra bất biến mỗi 500 bước (bao gồm minKeys occupancy sau borrow/merge)
+            if (s % 500 == 0) {
                 assertEquals(oracle.size(), bpt.size(),
                         () -> "size step=" + s + " seed=" + SEED);
                 bpt.checkInvariants();

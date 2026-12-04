@@ -96,6 +96,12 @@ class OracleTest {
                             () -> failMsg(currentStep, label, "REOPEN unexpected truncatedBytes"));
                 }
 
+                if (currentStep == TOTAL_OPS / 2) {
+                    store.compact();
+                    assertEquals(oracle.size(), store.size(),
+                            () -> failMsg(currentStep, label, "COMPACT size"));
+                }
+
                 if (currentStep % 5000 == 0) {
                     assertEquals(oracle.size(), store.size(),
                             () -> failMsg(currentStep, label, "size check"));
